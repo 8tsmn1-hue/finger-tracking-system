@@ -16,6 +16,7 @@
     .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
     label { display: block; font-size: 0.8rem; font-weight: 600; color: #475569; margin-bottom: 4px; }
     input, select { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 1rem; background: #fff; }
+    select:disabled { background: #f1f5f9; color: #64748b; }
     .video-wrapper { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; border-radius: 10px; overflow: hidden; }
     video, canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
     .status-badge {
@@ -57,12 +58,22 @@
           <input type="date" id="measureDate">
         </div>
         <div>
-          <label for="diseaseGroup">疾患群（グループ）</label>
+          <label for="diseaseGroup">対象</label>
           <select id="diseaseGroup">
             <option value="健常者">健常者</option>
-            <option value="骨折後回旋変形">骨折後回旋変形</option>
-            <option value="手指拘縮">手指拘縮</option>
-            <option value="その他">その他</option>
+            <option value="基節骨骨折">基節骨骨折</option>
+            <option value="中手骨骨折">中手骨骨折</option>
+          </select>
+        </div>
+        <div>
+          <label for="injuredFinger">損傷指</label>
+          <select id="injuredFinger" disabled>
+            <option value="なし">なし</option>
+            <option value="母指">母指</option>
+            <option value="示指">示指</option>
+            <option value="中指">中指</option>
+            <option value="環指">環指</option>
+            <option value="小指">小指</option>
           </select>
         </div>
         <div>
@@ -174,6 +185,20 @@
     window.addEventListener("unhandledrejection", (e) => {
       statusBadge.textContent = "通信/読込エラー: " + (e.reason?.message || e.reason);
     });
+
+    // 対象と損傷指の連動
+    const diseaseGroupEl = document.getElementById("diseaseGroup");
+    const injuredFingerEl = document.getElementById("injuredFinger");
+    function syncInjuredFinger() {
+      if (diseaseGroupEl.value === "健常者") {
+        injuredFingerEl.value = "なし";
+        injuredFingerEl.disabled = true;
+      } else {
+        injuredFingerEl.disabled = false;
+      }
+    }
+    diseaseGroupEl.addEventListener("change", syncInjuredFinger);
+    syncInjuredFinger();
 
     statusBadge.textContent = "ライブラリ読込中 (1/3)...";
     const { FilesetResolver, HandLandmarker } = await import(
@@ -415,4 +440,151 @@
     }
 
     const sub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
-    const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z
+    const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
+    const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
+    const cross = (a, b) => ({
+      x: a.y * b.z - a.z * b.y,
+      y: a.z * b.x - a.x * b.z,
+      z: a.x * b.y - a.y * b.x
+    });
+    const norm = v => Math.sqrt(dot(v, v)) || 1e-9;
+    const normalize = v => { const n = norm(v); return { x: v.x / n, y: v.y / n, z: v.z / n }; };
+
+    function computeAndDrawTrajectories(frames) {
+      const side = document.getElementById("handSide").value;
+      const trails2D = { 4: [], 8: [], 12: [], 16: [], 20: [] };
+      const d517List = [];
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+
+      for (const f of frames) {
+        const p0 = f[0], p5 = f[5], p17 = f[17];
+        const vIdx = sub(p5, p0);
+        const vPnk = sub(p17, p0);
+        const d517 = norm(sub(p5, p17)) * 1000;
+        d517List.push(d517);
+
+        const yAxis = normalize(add(vIdx, vPnk));
+        let zAxis = normalize(cross(vIdx, vPnk));
+        if (side === "L") zAxis = { x: -zAxis.x, y: -zAxis.y, z: -zAxis.z };
+        const xAxis = normalize(cross(yAxis, zAxis));
+
+        for (const t of TIPS) {
+          const rel = sub(f[t.idx], p0);
+          const xp = dot(rel, xAxis) * 1000;
+          const yp = dot(rel, yAxis) * 1000;
+          trails2D[t.idx].push({ x: xp, y: yp });
+          if (xp < minX) minX = xp;
+          if (xp > maxX) maxX = xp;
+          if (yp < minY) minY = yp;
+          if (yp > maxY) maxY = yp;
+        }
+      }
+
+      d517List.sort((a, b) => a - b);
+      const d517Med = d517List[Math.floor(d517List.length / 2)];
+      const xRangeStr = (idx) => {
+        const xs = trails2D[idx].map(p => p.x);
+        return (Math.max(...xs) - Math.min(...xs)).toFixed(1);
+      };
+
+      document.getElementById("resFrames").textContent = frames.length;
+      document.getElementById("resD517").textContent = d517Med.toFixed(1);
+      document.getElementById("resIdxX").textContent = xRangeStr(8);
+      document.getElementById("resMidX").textContent = xRangeStr(12);
+      document.getElementById("resRingX").textContent = xRangeStr(16);
+      document.getElementById("resPnkX").textContent = xRangeStr(20);
+      document.getElementById("resultsCard").style.display = "block";
+
+      // Draw static 0-5-17 plane plot
+      const tc = document.getElementById("trajCanvas");
+      const tctx = tc.getContext("2d");
+      const W = tc.width, H = tc.height, pad = 44;
+      tctx.clearRect(0, 0, W, H);
+      tctx.fillStyle = "#f8fafc";
+      tctx.fillRect(0, 0, W, H);
+
+      const spanX = Math.max(1, maxX - minX);
+      const spanY = Math.max(1, maxY - minY);
+      const scale = Math.min((W - 2 * pad) / spanX, (H - 2 * pad) / spanY);
+      const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+      const toX = x => W / 2 + (x - cx) * scale;
+      const toY = y => H / 2 - (y - cy) * scale;
+
+      tctx.strokeStyle = "#cbd5e1";
+      tctx.lineWidth = 1;
+      tctx.beginPath();
+      tctx.moveTo(pad, toY(0)); tctx.lineTo(W - pad, toY(0));
+      tctx.moveTo(toX(0), pad); tctx.lineTo(toX(0), H - pad);
+      tctx.stroke();
+
+      for (const t of TIPS) {
+        const pts = trails2D[t.idx];
+        tctx.strokeStyle = t.color;
+        tctx.lineWidth = 2.5;
+        tctx.beginPath();
+        tctx.moveTo(toX(pts[0].x), toY(pts[0].y));
+        for (let i = 1; i < pts.length; i++) {
+          tctx.lineTo(toX(pts[i].x), toY(pts[i].y));
+        }
+        tctx.stroke();
+        tctx.fillStyle = t.color;
+        tctx.beginPath();
+        tctx.arc(toX(pts[0].x), toY(pts[0].y), 5, 0, Math.PI * 2);
+        tctx.fill();
+      }
+    }
+
+    async function downloadCSV() {
+      const measureDate = document.getElementById("measureDate").value || todayIso;
+      const diseaseGroup = document.getElementById("diseaseGroup").value || "健常者";
+      const injuredFinger = document.getElementById("injuredFinger").value || "なし";
+      const safeGroup = diseaseGroup.replace(/[\\/:*?"<>|\s]/g, "");
+      const safeFinger = injuredFinger.replace(/[\\/:*?"<>|\s]/g, "");
+      const rawName = (document.getElementById("subjectId").value || "未入力").trim();
+      const safeName = rawName.replace(/[\\/:*?"<>|\s]/g, "");
+      const side = document.getElementById("handSide").value;
+      const trial = document.getElementById("trialNum").value;
+      const cameraDistanceCm = document.getElementById("cameraDistanceCm").value || "";
+      const palmWidthMm = document.getElementById("palmWidthMm").value || "";
+      const age = document.getElementById("age").value || "";
+      const sex = document.getElementById("sex").value || "";
+      const dominantHand = document.getElementById("dominantHand").value || "";
+
+      const dateStr = measureDate.replace(/-/g, "");
+      const filename = `${safeName}_${safeGroup}_${safeFinger}_5F_${side}_${trial}_${dateStr}.csv`;
+
+      const header = ["measure_date", "disease_group", "injured_finger", "subject_name", "hand_side", "trial", "frame", "time_sec", "handedness"];
+      for (let i = 0; i < 21; i++) {
+        const name = LM_NAMES[i];
+        header.push(`${name}_x`, `${name}_y`, `${name}_z`);
+      }
+      header.push("camera_distance_cm", "palm_width_mm", "age", "sex", "dominant_hand");
+
+      const metaCols = [cameraDistanceCm, palmWidthMm, age, sex, dominantHand];
+      const csvRows = recordedRows.map(r => [measureDate, diseaseGroup, injuredFinger, rawName, side, trial].concat(r, metaCols).join(","));
+
+      const csvContent = "\uFEFF" + header.join(",") + "\n" + csvRows.join("\n");
+      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const file = new File([blob], filename, { type: "text/csv" });
+
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file] });
+          return;
+        } catch (err) {
+          if (err.name === "AbortError") return;
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+  </script>
+</body>
+</html>
